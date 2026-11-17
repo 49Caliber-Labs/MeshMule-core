@@ -171,3 +171,12 @@ Open `http://localhost:3100` to launch the **MeshMule-Core 915 MHz Transceiver &
 - **Sponsorship & Research Grant Tiers:** [github.com/J-O-E-L-T (Sponsorship & Grant Matrix)](https://github.com/J-O-E-L-T#-github-sponsors--research-grants-why-back-my-work)
 - **Commercial Companion Platform:** Integrated with **[BiteWindow Vector7](https://github.com/49Caliber-Labs/bitewindow-vector7)** (7-Vector Hydrologic, Solunar, & Microclimate Telemetry Engine indexing 34,651 nationwide USGS waterways).
 - **License:** MIT License — see [LICENSE](LICENSE).
+
+---
+
+## 🌐 Live Ecosystem, Technical Guides & Field Infrastructure
+
+- **[49Caliber Labs Storefront & Research Portal](https://49caliber.com/):** Live portal covering commercial edge software, Sub-GHz mesh research, and federal/agricultural deployment tracks.
+- **[The Hydro Protocol (Mare Island & Carquinez Telemetry)](https://49caliber.com/hydro-telemetry.html):** Direct USGS tidal-coupling architecture, depth-scaled acoustic/Sub-GHz resonance, and barometric synthesis.
+- **[Custom Antenna Design & Receive-Only (`RX-Only`) Broadbanding](https://49caliber.com/rf-broadband.html):** 50-ohm VNA-matched 902–928 MHz radiating elements and wideband passive LNA/SAW front-ends (`10 MHz – 1.2 GHz`).
+- **[Orion Field Integration Partner Page](https://49caliber.com/orion-partner.html) & [Orion General Contracting, Inc. Portal](https://49caliber-labs.github.io/orion-general-contracting/):** Sister infrastructure organization supporting custom mast rigging, off-grid solar enclosures, and RF site walk-tests.
