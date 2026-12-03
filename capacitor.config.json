@@ -1,0 +1,23 @@
+{
+  "appId": "com.caliber49labs.meshmule",
+  "appName": "MeshMule-Core",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false,
+    "allowNavigation": [
+      "192.168.4.1",
+      "meshtastic.local",
+      "*.usgs.gov",
+      "*.noaa.gov",
+      "*.weather.gov"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false,
+    "backgroundColor": "#070e1d"
+  }
+}

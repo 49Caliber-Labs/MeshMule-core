@@ -15,7 +15,14 @@
  *  - Live Hardware GPS Coordinates (`POSITION_APP` PORTNUM=3)
  */
 
-import { clampToLoRaBudget, MAX_LORA_FRAME_BYTES } from '../utils/radioEncoder';
+import { Capacitor } from '@capacitor/core';
+import { BleClient } from '@capacitor-community/bluetooth-le';
+import {
+  clampToLoRaBudget,
+  decodeCompact16ByteBinary,
+  formatBinaryHex,
+  MAX_LORA_FRAME_BYTES,
+} from '../utils/radioEncoder';
 import { muleCollectorService } from '../mesh-core/muleCollectorService';
 import { bytesToHex as muleBytesToHex } from '../mesh-core/muleCodec';
 
@@ -55,7 +62,8 @@ export function detectPlatformCapabilities(): PlatformCapabilities {
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isAndroid = /Android/.test(ua);
   const isDesktop = !isIOS && !isAndroid;
-  const hasWebBluetooth = 'bluetooth' in navigator;
+  const isNative = Capacitor.isNativePlatform();
+  const hasWebBluetooth = 'bluetooth' in navigator || isNative;
   const hasWebSerial = 'serial' in navigator;
   const isBluefy = /Bluefy/i.test(ua) || (isIOS && hasWebBluetooth);
   const isSafari =
@@ -122,6 +130,7 @@ export interface RadioNode {
   lastHeard: Date;
   latitude?: number;
   longitude?: number;
+  altitudeMeters?: number;
   isLocalNode?: boolean;
 }
 
@@ -280,13 +289,24 @@ function encodeVarint(value: number): number[] {
   return bytes;
 }
 
-function decodeVarint(bytes: Uint8Array, offset: number): { value: number; nextOffset: number } | null {
+/**
+ * Decodes 1-to-10 byte Protobuf varints (including negative `int32` values like `rx_rssi = -87`,
+ * which serialize as 10-byte sign-extended 64-bit varints on the wire) without JS 32-bit shift wrap.
+ */
+export function decodeVarint(
+  bytes: Uint8Array,
+  offset: number
+): { value: number; nextOffset: number } | null {
   let result = 0;
   let shift = 0;
   let idx = offset;
-  while (idx < bytes.length && shift <= 35) {
+  while (idx < bytes.length && shift <= 63) {
     const byte = bytes[idx++];
-    result |= (byte & 0x7f) << shift;
+    if (shift < 28) {
+      result |= (byte & 0x7f) << shift;
+    } else if (shift === 28) {
+      result |= (byte & 0x0f) << 28;
+    }
     if ((byte & 0x80) === 0) {
       return { value: result >>> 0, nextOffset: idx };
     }
@@ -295,7 +315,7 @@ function decodeVarint(bytes: Uint8Array, offset: number): { value: number; nextO
   return null;
 }
 
-interface ProtoField {
+export interface ProtoField {
   fieldNumber: number;
   wireType: number;
   varint?: number;
@@ -307,7 +327,7 @@ interface ProtoField {
  * Universal zero-dependency Protobuf wire-format reader.
  * Safely decodes top-level or nested Protobuf messages without throwing on unknown fields.
  */
-function parseProtobufFields(buffer: Uint8Array): ProtoField[] {
+export function parseProtobufFields(buffer: Uint8Array): ProtoField[] {
   const fields: ProtoField[] = [];
   const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   let offset = 0;
@@ -486,24 +506,94 @@ export function wrapMeshtasticSerialFrame(protoBytes: Uint8Array): Uint8Array {
 }
 
 /**
- * Extracts a hardware GPS fix from a Meshtastic POSITION_APP (portnum=3) protobuf payload.
+ * Builds a standards-compliant Meshtastic `ToRadio` protobuf payload
+ * containing a binary `MeshPacket` on an arbitrary `portnum` (default `256 = PRIVATE_APP`).
  */
-function tryExtractPositionFromProtobuf(bytes: Uint8Array): HardwareGpsFix | null {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  for (let i = 0; i < bytes.length - 12; i++) {
-    if (bytes[i] === 0x0d && bytes[i + 5] === 0x15) {
-      const latI = view.getInt32(i + 1, true);
-      const lonI = view.getInt32(i + 6, true);
-      const lat = latI * 1e-7;
-      const lon = lonI * 1e-7;
-      if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && (Math.abs(lat) > 0.1 || Math.abs(lon) > 0.1)) {
-        return {
-          latitude: Number(lat.toFixed(6)),
-          longitude: Number(lon.toFixed(6)),
-          updatedAt: new Date(),
-          sourceNode: 'RADIO_GPS',
-        };
-      }
+export function buildMeshtasticToRadioBinaryPacket(
+  payloadBytes: Uint8Array,
+  portnum: number = 256,
+  channelIndex: number = 0,
+  destinationNodeNum: number = 0xffffffff
+): { protoBytes: Uint8Array; packetId: number } {
+  const dataMsg: number[] = [
+    0x08,
+    ...encodeVarint(portnum),
+    0x12,
+    ...encodeVarint(payloadBytes.length),
+    ...Array.from(payloadBytes),
+  ];
+
+  const pktId = (Math.floor(Math.random() * 0x7fffffff) + 1) >>> 0;
+  const meshPacket: number[] = [
+    0x15,
+    destinationNodeNum & 0xff,
+    (destinationNodeNum >>> 8) & 0xff,
+    (destinationNodeNum >>> 16) & 0xff,
+    (destinationNodeNum >>> 24) & 0xff,
+  ];
+
+  if (channelIndex > 0) {
+    meshPacket.push(0x18, ...encodeVarint(channelIndex));
+  }
+
+  meshPacket.push(
+    0x22,
+    ...encodeVarint(dataMsg.length),
+    ...dataMsg,
+    0x35,
+    pktId & 0xff,
+    (pktId >>> 8) & 0xff,
+    (pktId >>> 16) & 0xff,
+    (pktId >>> 24) & 0xff,
+    0x48,
+    0x03, // hop_limit = 3
+    0x50,
+    0x01 // want_ack = true
+  );
+
+  const toRadio: number[] = [0x0a, ...encodeVarint(meshPacket.length), ...meshPacket];
+  return {
+    protoBytes: new Uint8Array(toRadio),
+    packetId: pktId,
+  };
+}
+
+/**
+ * Extracts a hardware GPS fix from a Meshtastic POSITION_APP (portnum=3) protobuf payload
+ * using structured field decoding (latitude_i=1, longitude_i=2, altitude=3, sats_in_view=19/15).
+ */
+export function tryExtractPositionFromProtobuf(bytes: Uint8Array): HardwareGpsFix | null {
+  const fields = parseProtobufFields(bytes);
+  const latField = fields.find((f) => f.fieldNumber === 1 && f.fixed32 !== undefined);
+  const lonField = fields.find((f) => f.fieldNumber === 2 && f.fixed32 !== undefined);
+
+  if (latField?.fixed32 !== undefined && lonField?.fixed32 !== undefined) {
+    const tmp = new DataView(new ArrayBuffer(8));
+    tmp.setUint32(0, latField.fixed32, true);
+    tmp.setUint32(4, lonField.fixed32, true);
+    const lat = tmp.getInt32(0, true) * 1e-7;
+    const lon = tmp.getInt32(4, true) * 1e-7;
+
+    if (
+      lat >= -90 &&
+      lat <= 90 &&
+      lon >= -180 &&
+      lon <= 180 &&
+      (Math.abs(lat) > 0.001 || Math.abs(lon) > 0.001)
+    ) {
+      const altField = fields.find((f) => f.fieldNumber === 3 && f.varint !== undefined);
+      const satsField =
+        fields.find((f) => f.fieldNumber === 19 && f.varint !== undefined) ||
+        fields.find((f) => f.fieldNumber === 15 && f.varint !== undefined);
+
+      return {
+        latitude: Number(lat.toFixed(6)),
+        longitude: Number(lon.toFixed(6)),
+        altitudeMeters: altField?.varint !== undefined ? altField.varint | 0 : undefined,
+        satsInView: satsField?.varint !== undefined ? satsField.varint >>> 0 : undefined,
+        updatedAt: new Date(),
+        sourceNode: 'RADIO_GPS',
+      };
     }
   }
   return null;
@@ -553,6 +643,12 @@ export class MeshtasticRadioService {
   private bleFromRadioChar: any = null;
   private bleFromNumChar: any = null;
   private isBleUartFallback: boolean = false;
+  private nativeBleDeviceId: string | null = null;
+  private nativeBleActiveServiceUuid: string | null = null;
+  private nativeBleActiveNotifyUuid: string | null = null;
+  private bleGattChain: Promise<unknown> = Promise.resolve();
+  private isDrainingBle: boolean = false;
+  private bleDrainPending: boolean = false;
 
   private serialPort: any = null;
   private serialReader: any = null;
@@ -610,6 +706,10 @@ export class MeshtasticRadioService {
 
   public getPacketHistory(): RadioPacket[] {
     return [...this.packetRing];
+  }
+
+  public clearPacketHistory(): void {
+    this.packetRing = [];
   }
 
   public getDiscoveredNodes(): RadioNode[] {
@@ -1065,6 +1165,7 @@ export class MeshtasticRadioService {
           this.upsertNode(senderHex, {
             latitude: posFix.latitude,
             longitude: posFix.longitude,
+            altitudeMeters: posFix.altitudeMeters,
             snr: rxSnr,
             rssi: rxRssi,
           });
@@ -1109,42 +1210,73 @@ export class MeshtasticRadioService {
       this.emitDiagnostics();
     }
 
-    // PORTNUM 256: PRIVATE_APP (32-Byte MeshMule Binary Sensor & Ephemeris Frame)
-    if (portnum === 256 && payloadBytes && payloadBytes.length === 32) {
-      try {
-        const res = muleCollectorService.ingestRawMuleFrame(
-          payloadBytes,
-          senderHex || 'PEER_RADIO',
-          Date.now()
-        );
-        const hexStr = muleBytesToHex(payloadBytes);
-        this.recordAndEmitPacket({
-          id: `rx_mule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          sender: senderHex || 'PEER_RADIO',
-          payload: `MULE1:${hexStr} [${res.kind}:${res.dedupKey}|MAC:${res.macVerified ? 'OK' : 'FAIL'}]`,
-          timestamp: new Date(),
-          rssiDbm: rxRssi,
-          snrDb: rxSnr,
-          direction: 'rx',
-        });
-      } catch {
-        // Ignore non-MeshMule private port traffic
+    // PORTNUM 256: PRIVATE_APP (32-Byte MeshMule Binary or 16-Byte Compact Tactical Frame)
+    if (portnum === 256 && payloadBytes) {
+      if (payloadBytes.length === 32) {
+        try {
+          const res = muleCollectorService.ingestRawMuleFrame(
+            payloadBytes,
+            senderHex || 'PEER_RADIO',
+            Date.now()
+          );
+          const hexStr = muleBytesToHex(payloadBytes);
+          this.recordAndEmitPacket({
+            id: `rx_mule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            sender: senderHex || 'PEER_RADIO',
+            payload: `MULE1:${hexStr} [${res.kind}:${res.dedupKey}|MAC:${res.macVerified ? 'OK' : 'FAIL'}]`,
+            timestamp: new Date(),
+            rssiDbm: rxRssi,
+            snrDb: rxSnr,
+            direction: 'rx',
+          });
+        } catch {
+          // Ignore non-MeshMule private port traffic
+        }
+      } else if (payloadBytes.length === 16) {
+        const compact = decodeCompact16ByteBinary(payloadBytes);
+        if (compact && compact.crcValid) {
+          const latHem = compact.latitude >= 0 ? 'N' : 'S';
+          const lonHem = compact.longitude >= 0 ? 'E' : 'W';
+          const baroStr = `${compact.baroDeltaHundredths >= 0 ? '+' : ''}${(
+            compact.baroDeltaHundredths / 100
+          ).toFixed(2)}inHg`;
+          const condTag = compact.sosActive
+            ? 'SOS_DISTRESS'
+            : compact.fallingBaroActive
+            ? 'FALLING_BARO'
+            : 'COMPACT_16B';
+          this.recordAndEmitPacket({
+            id: `rx_c16_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            sender: senderHex || `NODE_${compact.nodeId.toString(16).toUpperCase()}`,
+            payload: `WPT:${Math.abs(compact.latitude).toFixed(4)}${latHem},${Math.abs(
+              compact.longitude
+            ).toFixed(4)}${lonHem}| TEMP:${compact.waterTempF}F| BITE_INDEX:${(
+              compact.biteScorePct / 10
+            ).toFixed(1)}| BATT:${compact.batteryPct}%| COND:${condTag} (${baroStr}) [${formatBinaryHex(
+              payloadBytes
+            )}]`,
+            timestamp: new Date(),
+            rssiDbm: rxRssi,
+            snrDb: rxSnr,
+            direction: 'rx',
+          });
+        }
       }
     }
   }
 
   private updatePacketAckState(meshPacketId: number, state: DeliveryAckState, detail: string) {
-    let changed = false;
+    let matchedPkt: RadioPacket | null = null;
     for (const pkt of this.packetRing) {
       if (pkt.meshPacketId === meshPacketId) {
         pkt.ackState = state;
         pkt.ackDetail = detail;
-        changed = true;
+        matchedPkt = pkt;
       }
     }
-    if (changed) {
+    if (matchedPkt) {
       for (const listener of this.packetListeners) {
-        if (this.packetRing[0]) listener(this.packetRing[0]);
+        listener(matchedPkt);
       }
     }
   }
@@ -1213,44 +1345,58 @@ export class MeshtasticRadioService {
   }
 
   /**
-   * Safe BLE characteristic write with automatic MTU chunking and writeValueWithResponse negotiation.
-   * If payload exceeds active ATT MTU, safely fragments into 20-byte chunks with paced yields.
+   * Serializes every BLE GATT read/write onto a single promise chain so Web Bluetooth
+   * and Android `BluetoothGatt` never collide with "GATT operation already in progress".
+   */
+  private enqueueBleGattOp<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.bleGattChain.then(op, op);
+    this.bleGattChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  /**
+   * Safe BLE characteristic write with single-flight GATT serialization, automatic MTU chunking,
+   * and writeValueWithResponse negotiation.
    */
   private async writeBleCharacteristic(char: any, data: Uint8Array): Promise<void> {
     if (!char) throw new Error('BLE Characteristic is not initialized.');
 
-    try {
-      if (typeof char.writeValueWithResponse === 'function') {
-        await char.writeValueWithResponse(data);
-        return;
+    return this.enqueueBleGattOp(async () => {
+      try {
+        if (typeof char.writeValueWithResponse === 'function') {
+          await char.writeValueWithResponse(data);
+          return;
+        }
+        if (typeof char.writeValue === 'function') {
+          await char.writeValue(data);
+          return;
+        }
+      } catch (err: any) {
+        const errMsg = err?.message || '';
+        const isSizeError = /length|size|mtu|buffer|attribute/i.test(errMsg);
+        if (!isSizeError && data.length <= 20) {
+          throw err;
+        }
       }
-      if (typeof char.writeValue === 'function') {
-        await char.writeValue(data);
-        return;
-      }
-    } catch (err: any) {
-      const errMsg = err?.message || '';
-      const isSizeError = /length|size|mtu|buffer|attribute/i.test(errMsg);
-      if (!isSizeError && data.length <= 20) {
-        throw err;
-      }
-    }
 
-    // Fragmented fallback: 20-byte chunks matching baseline BLE ATT MTU
-    const CHUNK_SIZE = 20;
-    for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
-      const chunk = data.slice(offset, Math.min(data.length, offset + CHUNK_SIZE));
-      if (typeof char.writeValueWithResponse === 'function') {
-        await char.writeValueWithResponse(chunk);
-      } else if (typeof char.writeValue === 'function') {
-        await char.writeValue(chunk);
-      } else if (typeof char.writeValueWithoutResponse === 'function') {
-        await char.writeValueWithoutResponse(chunk);
+      const CHUNK_SIZE = 20;
+      for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
+        const chunk = data.slice(offset, Math.min(data.length, offset + CHUNK_SIZE));
+        if (typeof char.writeValueWithResponse === 'function') {
+          await char.writeValueWithResponse(chunk);
+        } else if (typeof char.writeValue === 'function') {
+          await char.writeValue(chunk);
+        } else if (typeof char.writeValueWithoutResponse === 'function') {
+          await char.writeValueWithoutResponse(chunk);
+        }
+        if (offset + CHUNK_SIZE < data.length) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
       }
-      if (offset + CHUNK_SIZE < data.length) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    }
+    });
   }
 
   public getSignalQuality(): {
@@ -1288,11 +1434,18 @@ export class MeshtasticRadioService {
   }
 
   public async connectBluetooth(): Promise<boolean> {
-    if (typeof navigator === 'undefined' || !('bluetooth' in navigator)) {
+    const isNative = Capacitor.isNativePlatform();
+    const hasWebBle = typeof navigator !== 'undefined' && 'bluetooth' in navigator;
+
+    if (!isNative && !hasWebBle) {
       throw new Error('Web Bluetooth is not supported in this browser. Use Chrome or Edge, or connect via USB-C cable.');
     }
 
     await this.disconnect();
+
+    if (isNative) {
+      return this.connectNativeCapacitorBluetooth();
+    }
 
     // @ts-ignore
     const device = await navigator.bluetooth.requestDevice({
@@ -1392,17 +1545,158 @@ export class MeshtasticRadioService {
     return true;
   }
 
-  private async drainBleFromRadio(): Promise<void> {
-    if (!this.bleFromRadioChar) return;
+  /**
+   * Native Android / iOS Bluetooth Low Energy GATT bridge via `@capacitor-community/bluetooth-le`.
+   * Bypasses Android SystemWebView's missing `navigator.bluetooth` implementation by bridging
+   * directly to Android's native `BluetoothGatt` stack.
+   */
+  private async connectNativeCapacitorBluetooth(): Promise<boolean> {
+    await BleClient.initialize({ androidNeverForLocation: true });
+
+    const device = await BleClient.requestDevice({
+      services: [MESHTASTIC_SERVICE_UUID, ALT_BLE_SERVICE_UUID, NUS_SERVICE_UUID],
+      optionalServices: [
+        MESHTASTIC_SERVICE_UUID,
+        ALT_BLE_SERVICE_UUID,
+        NUS_SERVICE_UUID,
+        '0000180f-0000-1000-8000-00805f9b34fb',
+      ],
+      scanMode: 2,
+      allowExtendedAdvertising: true,
+    });
+
+    const deviceId = device.deviceId;
+    this.nativeBleDeviceId = deviceId;
+
+    await BleClient.connect(deviceId, () => {
+      this.nativeBleDeviceId = null;
+      this.nativeBleActiveServiceUuid = null;
+      this.nativeBleActiveNotifyUuid = null;
+      this.setLocalIdentity(null);
+      this.setStatus('disconnected', 'No Radio Connected');
+    });
+
+    let activeServiceUuid = MESHTASTIC_SERVICE_UUID;
+    let activeToRadioUuid = TORADIO_CHAR_UUID;
+    let activeFromRadioUuid = FROMRADIO_CHAR_UUID;
+    let activeFromNumUuid = FROMNUM_CHAR_UUID;
+    let useNusBridge = false;
+
     try {
-      for (let i = 0; i < 40; i++) {
-        const val: DataView = await this.bleFromRadioChar.readValue();
-        if (!val || val.byteLength === 0) break;
-        const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-        this.handleIncomingFromRadioBytes(bytes);
+      const services = await BleClient.getServices(deviceId);
+      const hasPrimary = services.some(
+        (s) => s.uuid.toLowerCase() === MESHTASTIC_SERVICE_UUID.toLowerCase()
+      );
+      if (!hasPrimary) {
+        const hasAlt = services.some(
+          (s) => s.uuid.toLowerCase() === ALT_BLE_SERVICE_UUID.toLowerCase()
+        );
+        const hasNus = services.some(
+          (s) => s.uuid.toLowerCase() === NUS_SERVICE_UUID.toLowerCase()
+        );
+        if (hasAlt) {
+          activeServiceUuid = ALT_BLE_SERVICE_UUID;
+          activeToRadioUuid = ALT_TORADIO_UUID;
+          activeFromRadioUuid = ALT_FROMRADIO_UUID;
+          activeFromNumUuid = ALT_FROMNUM_UUID;
+        } else if (hasNus) {
+          activeServiceUuid = NUS_SERVICE_UUID;
+          activeToRadioUuid = NUS_TX_CHAR_UUID;
+          activeFromNumUuid = NUS_RX_CHAR_UUID;
+          useNusBridge = true;
+        }
       }
     } catch {
-      // Queue drained
+      // Proceed with primary Meshtastic UUIDs
+    }
+
+    this.nativeBleActiveServiceUuid = activeServiceUuid;
+    this.nativeBleActiveNotifyUuid = activeFromNumUuid;
+
+    this.bleToRadioChar = {
+      writeValueWithResponse: async (chunk: Uint8Array) => {
+        const dv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        await BleClient.write(deviceId, activeServiceUuid, activeToRadioUuid, dv);
+      },
+      writeValueWithoutResponse: async (chunk: Uint8Array) => {
+        const dv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        await BleClient.writeWithoutResponse(deviceId, activeServiceUuid, activeToRadioUuid, dv);
+      },
+    };
+
+    if (useNusBridge) {
+      this.isBleUartFallback = true;
+      this.bleFromRadioChar = null;
+      await BleClient.startNotifications(
+        deviceId,
+        activeServiceUuid,
+        activeFromNumUuid,
+        (val: DataView) => {
+          const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+          const text = new TextDecoder().decode(bytes).trim();
+          if (text) {
+            this.recordAndEmitPacket({
+              id: `rx_ble_${Date.now()}`,
+              sender: device.name || 'BLE_Peer',
+              payload: text,
+              timestamp: new Date(),
+              direction: 'rx',
+            });
+          }
+        }
+      );
+    } else {
+      this.isBleUartFallback = false;
+      this.bleFromRadioChar = {
+        readValue: async (): Promise<DataView> => {
+          return await BleClient.read(deviceId, activeServiceUuid, activeFromRadioUuid);
+        },
+      };
+
+      const wantConfig = buildMeshtasticWantConfigPacket(Math.floor(Math.random() * 90000) + 10000);
+      await this.writeBleCharacteristic(this.bleToRadioChar, wantConfig);
+
+      await BleClient.startNotifications(
+        deviceId,
+        activeServiceUuid,
+        activeFromNumUuid,
+        () => {
+          this.drainBleFromRadio().catch(() => {});
+        }
+      );
+
+      await this.drainBleFromRadio();
+    }
+
+    this.setStatus('bluetooth', device.name || `Meshtastic BLE (${deviceId.slice(-5)})`);
+    return true;
+  }
+
+  private async drainBleFromRadio(): Promise<void> {
+    if (!this.bleFromRadioChar) return;
+    if (this.isDrainingBle) {
+      this.bleDrainPending = true;
+      return;
+    }
+
+    this.isDrainingBle = true;
+    try {
+      do {
+        this.bleDrainPending = false;
+        for (let i = 0; i < 64; i++) {
+          if (!this.bleFromRadioChar) break;
+          const val: DataView = await this.enqueueBleGattOp(() =>
+            this.bleFromRadioChar.readValue()
+          );
+          if (!val || val.byteLength === 0) break;
+          const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+          this.handleIncomingFromRadioBytes(bytes);
+        }
+      } while (this.bleDrainPending && this.bleFromRadioChar);
+    } catch {
+      // Queue drained or peripheral disconnected
+    } finally {
+      this.isDrainingBle = false;
     }
   }
 
@@ -1759,6 +2053,27 @@ export class MeshtasticRadioService {
       this.serialPort = null;
     }
 
+    if (this.nativeBleDeviceId) {
+      const devId = this.nativeBleDeviceId;
+      const svcUuid = this.nativeBleActiveServiceUuid;
+      const notifyUuid = this.nativeBleActiveNotifyUuid;
+      this.nativeBleDeviceId = null;
+      this.nativeBleActiveServiceUuid = null;
+      this.nativeBleActiveNotifyUuid = null;
+      if (svcUuid && notifyUuid) {
+        try {
+          await BleClient.stopNotifications(devId, svcUuid, notifyUuid);
+        } catch {
+          // Ignore if already stopped
+        }
+      }
+      try {
+        await BleClient.disconnect(devId);
+      } catch {
+        // Ignore
+      }
+    }
+
     if (this.bleDevice && this.bleDevice.gatt && this.bleDevice.gatt.connected) {
       try {
         this.bleDevice.gatt.disconnect();
@@ -1771,15 +2086,69 @@ export class MeshtasticRadioService {
     this.bleToRadioChar = null;
     this.bleFromRadioChar = null;
     this.bleFromNumChar = null;
+    this.isDrainingBle = false;
+    this.bleDrainPending = false;
     this.setLocalIdentity(null);
 
     this.setStatus('disconnected', 'No Radio Connected');
   }
 
+  private async writeRawProtoToActiveTransport(
+    protoBytes: Uint8Array,
+    uartFallbackText?: string
+  ): Promise<boolean> {
+    if (this.connectionStatus === 'bluetooth') {
+      if (!this.bleToRadioChar) {
+        throw new Error('BLE ToRadio characteristic not initialized.');
+      }
+      if ((this.isBleUartFallback || this.framingMode === 'raw_serial') && uartFallbackText) {
+        const prefix = this.bellAlertEnabled ? '\x07' : '';
+        const bytes = new TextEncoder().encode(prefix + uartFallbackText + '\n');
+        await this.writeBleCharacteristic(this.bleToRadioChar, bytes);
+      } else {
+        await this.writeBleCharacteristic(this.bleToRadioChar, protoBytes);
+      }
+      return true;
+    }
+
+    if (this.connectionStatus === 'serial') {
+      if (!this.serialPort || !this.serialPort.writable) {
+        throw new Error('USB Serial port is not writable.');
+      }
+      const writer = this.serialPort.writable.getWriter();
+      try {
+        if (this.framingMode === 'meshtastic_protobuf' || !uartFallbackText) {
+          const framed = wrapMeshtasticSerialFrame(protoBytes);
+          await writer.write(framed);
+        } else {
+          const prefix = this.bellAlertEnabled ? '\x07' : '';
+          const rawBytes = new TextEncoder().encode(prefix + uartFallbackText + '\r\n');
+          await writer.write(rawBytes);
+        }
+      } finally {
+        writer.releaseLock();
+      }
+      return true;
+    }
+
+    if (this.connectionStatus === 'wifi') {
+      await fetch(`http://${this.wifiHost}/api/v1/toradio`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/x-protobuf' },
+        body: protoBytes as unknown as BodyInit,
+        mode: 'no-cors',
+      });
+      return true;
+    }
+
+    return false;
+  }
+
   public async sendRadioPayload(
     payloadText: string,
     channelIndex: number = 0,
-    destinationNodeNum: number = 0xffffffff
+    destinationNodeNum: number = 0xffffffff,
+    options?: { skipRingRecord?: boolean; ackDetailLabel?: string }
   ): Promise<{ sent: boolean; packetId?: number }> {
     const clamped = clampToLoRaBudget(payloadText, MAX_LORA_FRAME_BYTES);
     if (!clamped) return { sent: false };
@@ -1795,51 +2164,66 @@ export class MeshtasticRadioService {
       destinationNodeNum
     );
 
-    if (this.connectionStatus === 'bluetooth') {
-      if (!this.bleToRadioChar) {
-        throw new Error('BLE ToRadio characteristic not initialized.');
-      }
-      if (this.isBleUartFallback || this.framingMode === 'raw_serial') {
-        const prefix = this.bellAlertEnabled ? '\x07' : '';
-        const bytes = new TextEncoder().encode(prefix + clamped + '\n');
-        await this.writeBleCharacteristic(this.bleToRadioChar, bytes);
-      } else {
-        await this.writeBleCharacteristic(this.bleToRadioChar, protoBytes);
-      }
-      return { sent: true, packetId };
-    }
-
-    if (this.connectionStatus === 'serial') {
-      if (!this.serialPort || !this.serialPort.writable) {
-        throw new Error('USB Serial port is not writable.');
-      }
-      const writer = this.serialPort.writable.getWriter();
-      try {
-        if (this.framingMode === 'meshtastic_protobuf') {
-          const framed = wrapMeshtasticSerialFrame(protoBytes);
-          await writer.write(framed);
-        } else {
-          const prefix = this.bellAlertEnabled ? '\x07' : '';
-          const rawBytes = new TextEncoder().encode(prefix + clamped + '\r\n');
-          await writer.write(rawBytes);
-        }
-      } finally {
-        writer.releaseLock();
-      }
-      return { sent: true, packetId };
-    }
-
-    if (this.connectionStatus === 'wifi') {
-      await fetch(`http://${this.wifiHost}/api/v1/toradio`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/x-protobuf' },
-        body: protoBytes as unknown as BodyInit,
-        mode: 'no-cors',
+    const sent = await this.writeRawProtoToActiveTransport(protoBytes, clamped);
+    if (sent && !options?.skipRingRecord) {
+      const senderTag = this.localIdentity
+        ? `_${this.localIdentity.shortSuffix} (TX)`
+        : 'LOCAL_TX';
+      this.recordAndEmitPacket({
+        id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        meshPacketId: packetId,
+        sender: senderTag,
+        payload: clamped,
+        timestamp: new Date(),
+        direction: 'tx',
+        ackState: 'queued',
+        ackDetail:
+          options?.ackDetailLabel || 'Transmitting over 915 MHz mesh — awaiting peer ACK...',
       });
-      return { sent: true, packetId };
     }
 
-    return { sent: false };
+    return { sent, packetId };
+  }
+
+  /**
+   * Transmits a raw binary frame (such as the 16-Byte Compact Telemetry payload or 32-Byte MeshMule frame)
+   * on `PORTNUM = 256` (`PRIVATE_APP`) and tracks hardware routing ACKs in `packetRing`.
+   */
+  public async sendBinaryPayload(
+    payloadBytes: Uint8Array,
+    summaryLabel: string,
+    portnum: number = 256,
+    channelIndex: number = 0,
+    destinationNodeNum: number = 0xffffffff
+  ): Promise<{ sent: boolean; packetId?: number }> {
+    if (this.connectionStatus === 'disconnected') {
+      throw new Error('No radio connected. Connect your radio via USB-C cable, Bluetooth, or Wi-Fi first.');
+    }
+
+    const { protoBytes, packetId } = buildMeshtasticToRadioBinaryPacket(
+      payloadBytes,
+      portnum,
+      channelIndex,
+      destinationNodeNum
+    );
+    const hexSummary = `${summaryLabel} [${formatBinaryHex(payloadBytes)}]`;
+    const sent = await this.writeRawProtoToActiveTransport(protoBytes, hexSummary);
+    if (sent) {
+      const senderTag = this.localIdentity
+        ? `_${this.localIdentity.shortSuffix} (TX)`
+        : 'LOCAL_TX';
+      this.recordAndEmitPacket({
+        id: `tx_bin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        meshPacketId: packetId,
+        sender: senderTag,
+        payload: hexSummary,
+        timestamp: new Date(),
+        direction: 'tx',
+        ackState: 'queued',
+        ackDetail: `${payloadBytes.length}B binary frame sent on PORTNUM=${portnum} — awaiting peer ACK...`,
+      });
+    }
+    return { sent, packetId };
   }
 
   /**
@@ -1853,11 +2237,13 @@ export class MeshtasticRadioService {
     channelIndex: number = 0
   ): Promise<{ sentOverRf: boolean; wirePayload: string; packetId?: number }> {
     const hex64 = muleBytesToHex(frameBytes);
-    const wirePayload = `MULE1:${hex64} ${summaryLabel}`.slice(0, MAX_LORA_FRAME_BYTES);
+    const wirePayload = clampToLoRaBudget(`MULE1:${hex64} ${summaryLabel}`, MAX_LORA_FRAME_BYTES);
     const localSender = this.localIdentity?.nodeHexId || 'LOCAL_MULE';
 
     if (this.connectionStatus !== 'disconnected') {
-      const res = await this.sendRadioPayload(wirePayload, channelIndex);
+      const res = await this.sendRadioPayload(wirePayload, channelIndex, 0xffffffff, {
+        skipRingRecord: true,
+      });
       this.recordAndEmitPacket({
         id: `tx_mule_${Date.now()}`,
         meshPacketId: res.packetId,
@@ -1866,7 +2252,7 @@ export class MeshtasticRadioService {
         timestamp: new Date(),
         direction: 'tx',
         ackState: 'queued',
-        ackDetail: '32B MeshMule frame sent to SX1262 LoRa transceiver',
+        ackDetail: '32B MeshMule frame sent to SX1262 LoRa transceiver — awaiting peer ACK...',
       });
       return { sentOverRf: res.sent, wirePayload, packetId: res.packetId };
     }

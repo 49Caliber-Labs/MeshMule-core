@@ -264,15 +264,19 @@ export function solveBarometricPhasedArray(samples: BaroArrayNodeSample[]): Baro
   const cosLat = Math.cos(centroidLat * DEG_TO_RAD);
 
   const normalizedNodes: NormalizedBaroNode[] = validSamples.map((s) => {
+    const safeElev = Number.isFinite(s.elevationMetersAsl) ? s.elevationMetersAsl : 0;
+    const safeTemp = Number.isFinite(s.ambientTempC) ? s.ambientTempC : 15;
     const seaLevelPressureHpa = s.isSeaLevelNormalized
       ? s.stationPressureHpa
-      : reduceToSeaLevelPressureHpa(s.stationPressureHpa, s.elevationMetersAsl, s.ambientTempC);
+      : reduceToSeaLevelPressureHpa(s.stationPressureHpa, safeElev, safeTemp);
 
     const eastKm = (s.lon - centroidLon) * DEG_TO_RAD * EARTH_RADIUS_KM * cosLat;
     const northKm = (s.lat - centroidLat) * DEG_TO_RAD * EARTH_RADIUS_KM;
 
     return {
       ...s,
+      elevationMetersAsl: safeElev,
+      ambientTempC: safeTemp,
       seaLevelPressureHpa,
       eastKm: Number(eastKm.toFixed(3)),
       northKm: Number(northKm.toFixed(3)),
@@ -325,7 +329,18 @@ export function solveBarometricPhasedArray(samples: BaroArrayNodeSample[]): Baro
   let dPdxPerKm = 0;
   let dPdyPerKm = 0;
 
-  if (N >= 3) {
+  // Centered spatial covariance for collinear/narrow-canyon fallback
+  let cxz = 0;
+  let cyz = 0;
+  for (const node of normalizedNodes) {
+    const dz = node.seaLevelPressureHpa - meanSeaLevelPressureHpa;
+    cxz += node.eastKm * dz;
+    cyz += node.northKm * dz;
+  }
+  const traceXY = sxx + syy;
+  const detXY = sxx * syy - sxy * sxy;
+
+  if (N >= 3 && traceXY > 1e-4 && detXY > 0.0025 * traceXY * traceXY) {
     const coeffs = solveLinear3x3(
       [
         [sxx, sxy, sx],
@@ -337,16 +352,14 @@ export function solveBarometricPhasedArray(samples: BaroArrayNodeSample[]): Baro
     if (coeffs) {
       dPdxPerKm = coeffs[0];
       dPdyPerKm = coeffs[1];
+    } else {
+      dPdxPerKm = cxz / traceXY;
+      dPdyPerKm = cyz / traceXY;
     }
-  } else if (N === 2) {
-    const dx = normalizedNodes[1].eastKm - normalizedNodes[0].eastKm;
-    const dy = normalizedNodes[1].northKm - normalizedNodes[0].northKm;
-    const distSq = dx * dx + dy * dy;
-    if (distSq > 0.01) {
-      const dP = normalizedNodes[1].seaLevelPressureHpa - normalizedNodes[0].seaLevelPressureHpa;
-      dPdxPerKm = (dP * dx) / distSq;
-      dPdyPerKm = (dP * dy) / distSq;
-    }
+  } else if (N >= 2 && traceXY > 1e-4) {
+    // 1D principal-axis Moore-Penrose projection for collinear river-canyon arrays or 2-node pairs
+    dPdxPerKm = cxz / traceXY;
+    dPdyPerKm = cyz / traceXY;
   }
 
   // Convert hPa/km to standard synoptic scale hPa/100km (clamped to physical mesoscale bounds)
@@ -481,6 +494,11 @@ export function solveGpsDeniedCanyonLocation(
       typeof a.rssiDbm === 'number'
   );
 
+  const safeLocalPressure = Number.isFinite(localRawStationPressureHpa)
+    ? localRawStationPressureHpa
+    : 890.0;
+  const safeLocalTemp = Number.isFinite(localAmbientTempC) ? localAmbientTempC : 15.0;
+
   // Synthesize sea-level reference pressure from peer nodes
   const baroPeers = peerAnchors.filter(
     (a) => Number.isFinite(a.stationPressureHpa) && a.stationPressureHpa > 500
@@ -496,8 +514,8 @@ export function solveGpsDeniedCanyonLocation(
                   ? p.stationPressureHpa
                   : reduceToSeaLevelPressureHpa(
                       p.stationPressureHpa,
-                      p.elevationMetersAsl,
-                      p.ambientTempC
+                      Number.isFinite(p.elevationMetersAsl) ? p.elevationMetersAsl : 0,
+                      Number.isFinite(p.ambientTempC) ? p.ambientTempC : 15
                     )),
               0
             ) / baroPeers.length
@@ -506,9 +524,9 @@ export function solveGpsDeniedCanyonLocation(
       : 1013.25;
 
   const estimatedElevationMetersAsl = solveBarometricElevationMeters(
-    localRawStationPressureHpa,
+    safeLocalPressure,
     referenceSeaLevelHpa,
-    localAmbientTempC
+    safeLocalTemp
   );
   const estimatedElevationFeetAsl = Math.round(estimatedElevationMetersAsl * 3.28084);
   const verticalUncertaintyFeet = baroPeers.length >= 2 ? 14 : 38;

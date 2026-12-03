@@ -64,35 +64,36 @@ Simultaneously, thousands of hikers, anglers, backcountry rangers, and field res
 
 Standard JSON or ASCII strings consume 180–250 bytes, causing LoRa packet fragmentation, high collision rates, and rapid battery drain. [`src/mesh-core/muleCodec.ts`](src/mesh-core/muleCodec.ts) packs complete multi-sensor time-series envelopes into an exact **32-byte (256-bit) binary frame**:
 
-### A. Outbound Citizen-Science Sensor Harvest Frame (`Magic = 0xA1`, 32 Bytes)
+### A. Outbound Citizen-Science Sensor Harvest Frame (`Magic = 0xA1`, 32 Bytes, Little-Endian)
 
 | Byte Offset | Field | Encoding / Bit Width | Range & Precision |
 | :--- | :--- | :--- | :--- |
 | `0` | **Magic Header** | `uint8` (`0xA1`) | Identifies MeshMule `v1` Sensor Harvest Frame |
-| `1..3` | **Domain & Sequence** | `4-bit` Domain + `20-bit` Seq | 5 Agency Domains (`NPS`, `USGS`, `USFS`, `CDFW`, `NRCS`), `0..1,048,575` Seq |
-| `4..8` | **Station Callsign** | `6 x 6-bit` Base-64 + `4-bit` Flags | 6-char station ID (e.g. `YOS-G1`, `MRC-H4`) + Solar/Tamper/Alert flags |
-| `9` | **Battery & Step** | `7-bit` Battery % + `1-bit` Step | `0..100%` LiFePO4 State of Charge; `15m` or `30m` historical delta interval |
-| `10..11` | **RTC Relative Age** | `uint16` (Big-Endian) | Seconds elapsed (`0..65,535s`) between sensor sample and LoRa TX |
-| `12..14` | **Latitude** | `int24` Fixed-Point | $[-90^\circ, +90^\circ]$ at $\approx 1.1\text{ m}$ spatial resolution |
-| `15..17` | **Longitude** | `int24` Fixed-Point | $[-180^\circ, +180^\circ]$ at $\approx 2.2\text{ m}$ spatial resolution |
-| `18..19` | **Elevation ASL** | `uint16` | $-500\text{ m}$ to $+6,053\text{ m}$ ASL ($0.1\text{ m}$ internal scaling) |
-| `20..24` | **3-Channel Telemetry** | `14-bit` Pri + `14-bit` Sec + `12-bit` Ter | Domain-scaled primary, secondary, and tertiary scientific metrics |
-| `25..27` | **5-Step Time-Series** | `5 x 4-bit` Signed Deltas | Reconstructs 6-point historical curve over the past $1.25\text{–}2.5\text{ hours}$ |
-| `28..31` | **SipHash-2-4 MAC** | `uint32` (Big-Endian) | 32-bit keyed cryptographic message authentication code over Bytes `0..27` |
+| `1` | **Domain, Step & Flags** | `[7:4]` Domain + `[3:2]` Step + `[1:0]` Solar/Alert | 5 Agency Domains (`USGS=1`, `NPS=2`, `USFS=3`, `CDFW=4`, `NRCS=5`); `5/15/30/60m` step |
+| `2` | **Tamper & Battery** | `[7]` Tamper + `[6:0]` Battery % | `0..100%` LiFePO4 State of Charge + enclosure tamper flag |
+| `3..8` | **Station Callsign** | `6-byte` ASCII (`[A-Z0-9-]`) | Space-padded 6-character station ID (e.g. `YOS-G1`, `MRC-H4`) |
+| `9..10` | **Sequence Number** | `uint16 LE` | `0..65,535` rolling frame sequence ID (`stationCallsign:sequenceNumber` dedup key) |
+| `11` | **RTC Relative Age** | `uint8` (`15s` ticks) | `0..3,825s` elapsed between sensor sample and LoRa TX |
+| `12..14` | **Latitude** | `int24 LE` Fixed-Point | $[-90^\circ, +90^\circ]$ scaled by $8,388,607 / 90$ ($\approx 1.1\text{ m}$ precision) |
+| `15..17` | **Longitude** | `int24 LE` Fixed-Point | $[-180^\circ, +180^\circ]$ scaled by $8,388,607 / 180$ ($\approx 2.2\text{ m}$ precision) |
+| `18..19` | **Elevation ASL** | `int16 LE` | $-500\text{ m}$ to $+32,767\text{ m}$ ASL (`1 m` integer resolution) |
+| `20..25` | **3-Channel Telemetry** | `int16 LE` Pri + `uint16 LE` Sec + `uint16 LE` Ter | Domain-scaled primary, secondary, and tertiary scientific metrics |
+| `26..27` | **4-Step Time-Series** | `4 x 4-bit` Signed Deltas | Reconstructs 5-point curve (`t-4..t0`) in `0.1` primary-unit offsets |
+| `28..31` | **SipHash-2-4 MAC** | `uint32 LE` | 32-bit keyed cryptographic message authentication code over Bytes `0..27` |
 
-### B. Inbound "Ridge-Mule" 24-Hour USGS Hydrograph & Ephemeris (`Magic = 0xB2`, 32 Bytes)
+### B. Inbound "Ridge-Mule" 24-Hour USGS Hydrograph & Ephemeris (`Magic = 0xB2`, 32 Bytes, Little-Endian)
 
 | Byte Offset | Field | Encoding / Bit Width | Purpose |
 | :--- | :--- | :--- | :--- |
 | `0` | **Magic Header** | `uint8` (`0xB2`) | Identifies Ridge-Mule Canyon Ephemeris Broadcast |
-| `1..4` | **USGS Gauge ID** | `uint32` | 8-digit USGS Station Number (e.g., `11264500` Merced River at Happy Isles) |
-| `5..6` | **Sequence Number** | `uint16` | Rolling broadcast sequence ID for canyon deduplication |
-| `7..8` | **Relative Age (s)** | `uint16` | Age in seconds since the ridge mule fetched the live USGS/NOAA feed |
-| `9..13` | **Met/Hydro Snapshot** | `WaterTemp`, `P0`, `ΔP_3h`, `BiteScore`, `NWS` | Instantaneous canyon environmental & flash-flood alert vector |
-| `14..17` | **Hydrograph Bounds** | `uint16` Min CFS + `uint16` Max CFS | 24-hour discharge envelope bounds ($0..65,535\text{ CFS}$) |
-| `18..23` | **24h Curve Nibbles** | `12 x 4-bit` Quantized Nibbles | 12 two-hour discharge steps reconstructing the full 24-hour river hydrograph |
-| `24..27` | **Reserved / CRC** | `uint32` | Ephemeris integrity & hop metadata |
-| `28..31` | **SipHash-2-4 MAC** | `uint32` | 32-bit keyed cryptographic authentication tag over Bytes `0..27` |
+| `1` | **NWS Alert & Version** | `[7:4]` NWS Code + `[3:0]` Ver (`1`) | Flash-flood / squall alert level (`0..15`) + protocol version |
+| `2..5` | **USGS Gauge ID** | `uint32 LE` | 8-digit USGS Station Number (e.g., `11264500` Merced River at Happy Isles) |
+| `6..7` | **Sequence Number** | `uint16 LE` | Rolling broadcast sequence ID for canyon deduplication |
+| `8..15` | **Met/Hydro Snapshot** | `WaterTemp`, `P0`, `ΔP_3h`, `Score`, `Flags` | `int16 LE` Temp ($\times 100\,^\circ\text{C}$), `uint16 LE` $(P_0-850)\times 100$, `int16 LE` $\Delta P_{3\text{h}}\times 100$, `uint8` Score |
+| `16..19` | **Hydrograph Bounds** | `uint16 LE` Min CFS + `uint16 LE` Max CFS | 24-hour discharge envelope bounds ($0..65,535\text{ CFS}$) |
+| `20..25` | **24h Curve Nibbles** | `12 x 4-bit` Quantized Nibbles | 12 two-hour discharge steps reconstructing the full 24-hour river hydrograph |
+| `26..27` | **Epoch Minute Check** | `uint16 LE` | Broadcast epoch-minute rolling freshness check |
+| `28..31` | **SipHash-2-4 MAC** | `uint32 LE` | 32-bit keyed cryptographic authentication tag over Bytes `0..27` |
 
 ---
 

@@ -52,6 +52,7 @@ import {
   decodeRadioPacket,
   encodeCompact16ByteBinary,
   formatBinaryHex,
+  utf8ByteLength,
   MAX_LORA_FRAME_BYTES,
 } from '../utils/radioEncoder';
 import {
@@ -67,28 +68,40 @@ import {
   RfTomographyPeerInput,
 } from '../mesh-core';
 
-interface TacticalRadioModalProps {
+export type TacticalModalTab = 'comms' | 'mule' | 'array' | 'nodes' | 'diagnostics' | 'rf_calc';
+
+export interface TacticalRadioModalProps {
   isOpen: boolean;
   onClose: () => void;
+  hostMode?: 'standalone' | 'bitewindow';
+  initialTab?: TacticalModalTab;
   currentLocation?: FisheryLocation;
   highVisMode?: boolean;
   currentBiteIndex?: number;
+  biteScore?: number;
   currentFlowCfs?: number;
   currentWaterTemp?: number;
   currentCoordinates?: { lat: number; lng: number };
   currentSolunarPeak?: string;
+  solunarPeakLabel?: string;
+  onSyncHardwareGps?: (lat: number, lng: number, nodeName: string) => void;
 }
 
 export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
   isOpen,
   onClose,
+  hostMode = 'standalone',
+  initialTab = 'comms',
   currentLocation,
   highVisMode = false,
   currentBiteIndex,
+  biteScore,
   currentFlowCfs,
   currentWaterTemp,
   currentCoordinates,
   currentSolunarPeak,
+  solunarPeakLabel,
+  onSyncHardwareGps,
 }) => {
   const [hardwareGpsFix, setHardwareGpsFix] = useState<HardwareGpsFix | null>(
     meshtasticRadioService.getLastHardwareGpsFix()
@@ -120,9 +133,22 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
     }
   }, []);
 
-  const effectiveBiteIndex = currentBiteIndex ?? 8.4;
-  const effectiveFlowCfs = currentFlowCfs ?? currentLocation?.streamflowCfs ?? 450;
-  const effectiveWaterTemp = currentWaterTemp ?? currentLocation?.waterTempF ?? 68;
+  const parsedLocationFlow = useMemo(() => {
+    if (typeof currentLocation?.streamflowCfs === 'number') {
+      return currentLocation.streamflowCfs;
+    }
+    if (currentLocation?.flowRate) {
+      const m = currentLocation.flowRate.replace(/,/g, '').match(/(\d+(\.\d+)?)/);
+      if (m) return Number(m[1]);
+    }
+    return undefined;
+  }, [currentLocation?.streamflowCfs, currentLocation?.flowRate]);
+
+  const effectiveBiteIndex =
+    currentBiteIndex ?? (biteScore !== undefined ? Number((biteScore / 10).toFixed(1)) : 8.4);
+  const effectiveFlowCfs = currentFlowCfs ?? parsedLocationFlow ?? 450;
+  const effectiveWaterTemp =
+    currentWaterTemp ?? currentLocation?.waterTempF ?? currentLocation?.waterTemp ?? 68;
   const effectiveCoords = useMemo(() => {
     if (useRadioGps && hardwareGpsFix) {
       return { lat: hardwareGpsFix.latitude, lng: hardwareGpsFix.longitude };
@@ -130,8 +156,8 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
     return currentCoordinates ?? currentLocation?.coordinates ?? { lat: 38.521, lng: -121.492 };
   }, [useRadioGps, hardwareGpsFix, currentCoordinates, currentLocation?.coordinates]);
 
-  const effectiveWaterwayName = currentLocation?.name ?? 'ACTIVE_WATERWAY';
-  const effectiveSolunar = currentSolunarPeak ?? 'MAJOR 14:15-16:15';
+  const effectiveWaterwayName = currentLocation?.name ?? 'ACTIVE_BASIN';
+  const effectiveSolunar = currentSolunarPeak ?? solunarPeakLabel ?? 'MAJOR 14:15-16:15';
 
   const [connectionStatus, setConnectionStatus] = useState<RadioConnectionStatus>(
     meshtasticRadioService.getConnectionStatus()
@@ -146,10 +172,12 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
   const [customMessage, setCustomMessage] = useState<string>('');
   const [isTransmitting, setIsTransmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<
-    'comms' | 'mule' | 'array' | 'nodes' | 'diagnostics' | 'rf_calc'
-  >('comms');
+  const [activeTab, setActiveTab] = useState<TacticalModalTab>(initialTab);
   const [isUnlockingRegion, setIsUnlockingRegion] = useState<boolean>(false);
+  const [gatewayUrlInput, setGatewayUrlInput] = useState<string>(() =>
+    muleCollectorService.getGatewayEndpoint()
+  );
+  const [showGatewayConfig, setShowGatewayConfig] = useState<boolean>(false);
 
   // MeshMule Citizen-Science Outbox & Ridge-Mule Ephemeris State
   const [harvestEnvelopes, setHarvestEnvelopes] = useState<StoredMuleHarvestEnvelope[]>(() =>
@@ -240,8 +268,24 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  const compactBinaryHex = useMemo(() => {
-    const bytes = encodeCompact16ByteBinary({
+  useEffect(() => {
+    if (isOpen && initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    if (useRadioGps && hardwareGpsFix && onSyncHardwareGps) {
+      onSyncHardwareGps(
+        hardwareGpsFix.latitude,
+        hardwareGpsFix.longitude,
+        hardwareGpsFix.sourceNode || 'RADIO_GPS'
+      );
+    }
+  }, [useRadioGps, hardwareGpsFix, onSyncHardwareGps]);
+
+  const compactBinaryBytes = useMemo(() => {
+    return encodeCompact16ByteBinary({
       nodeId: localIdentity ? localIdentity.nodeNum & 0xffff : 0x0001,
       latitude: effectiveCoords.lat,
       longitude: effectiveCoords.lng,
@@ -251,8 +295,16 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
       flags: 0b00001110,
       batteryPct: 100,
     });
-    return formatBinaryHex(bytes);
-  }, [localIdentity, effectiveCoords.lat, effectiveCoords.lng, effectiveBiteIndex, effectiveWaterTemp, currentLocation?.barometer3hDelta]);
+  }, [
+    localIdentity,
+    effectiveCoords.lat,
+    effectiveCoords.lng,
+    effectiveBiteIndex,
+    effectiveWaterTemp,
+    currentLocation?.barometer3hDelta,
+  ]);
+
+  const compactBinaryHex = useMemo(() => formatBinaryHex(compactBinaryBytes), [compactBinaryBytes]);
 
   const lineOfSightKm = useMemo(() => {
     return 4.12 * (Math.sqrt(Math.max(0.5, localAntennaMeters)) + Math.sqrt(Math.max(0.5, remoteAntennaMeters)));
@@ -286,7 +338,7 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
           callsign: peer.shortName || peer.id.slice(-4).toUpperCase(),
           lat: peer.latitude,
           lon: peer.longitude,
-          elevationMetersAsl: 620,
+          elevationMetersAsl: peer.altitudeMeters ?? currentLocation?.elevationMeters ?? 620,
           stationPressureHpa: baseSeaLevelHpa,
           isSeaLevelNormalized: true,
           ambientTempC: localAmbientTempC,
@@ -515,23 +567,34 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
     try {
       const result = await meshtasticRadioService.sendRadioPayload(payloadText);
       if (result.sent) {
-        const txPkt: RadioPacket = {
-          id: `tx_${Date.now()}`,
-          meshPacketId: result.packetId,
-          sender: localIdentity ? `_${localIdentity.shortSuffix} (TX)` : 'LOCAL_TX',
-          payload: payloadText,
-          timestamp: new Date(),
-          direction: 'tx',
-          ackState: 'queued',
-          ackDetail: 'Transmitting over 915 MHz mesh — awaiting peer ACK...',
-        };
-        setPacketHistory((prev) => [txPkt, ...prev].slice(0, 64));
+        setPacketHistory(meshtasticRadioService.getPacketHistory());
         setCustomMessage('');
       } else {
         setErrorMessage('Failed to transmit frame over radio.');
       }
     } catch (err: any) {
       setErrorMessage(err?.message || 'Radio transmission failed.');
+    } finally {
+      setIsTransmitting(false);
+    }
+  };
+
+  const handleSendCompact16Binary = async () => {
+    if (connectionStatus === 'disconnected') {
+      setErrorMessage('Connect a radio via USB-C, Bluetooth, or Wi-Fi before transmitting 16B binary.');
+      return;
+    }
+    setIsTransmitting(true);
+    setErrorMessage(null);
+    try {
+      const res = await meshtasticRadioService.sendBinaryPayload(compactBinaryBytes, 'COMPACT_16B', 256);
+      if (res.sent) {
+        setPacketHistory(meshtasticRadioService.getPacketHistory());
+      } else {
+        setErrorMessage('Failed to transmit 16-byte binary payload.');
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || '16B binary transmission failed.');
     } finally {
       setIsTransmitting(false);
     }
@@ -734,10 +797,17 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
     setErrorMessage(null);
     setCollectorStatusMsg(null);
     try {
+      muleCollectorService.setGatewayEndpoint(gatewayUrlInput);
       const res = await muleCollectorService.syncWithGateway();
-      setCollectorStatusMsg(
-        `Gateway Sync Complete [${res.receiptId}]: ${res.ingestedCount} new frames ingested, ${res.deduplicatedCount} multi-mule witness records merged (${res.totalLedgerRecords} total verified in agency ledger).`
-      );
+      if (res.mode === 'LOCAL_OFFLINE_LEDGER') {
+        setCollectorStatusMsg(
+          `Local Outbox Verified [${res.receiptId}]: ${res.ingestedCount}/${res.totalLedgerRecords} SipHash-2-4 frames cryptographically verified & persisted offline. Ready for GeoJSON/CSV GIS export or remote agency URL sync.`
+        );
+      } else {
+        setCollectorStatusMsg(
+          `Gateway Sync Complete [${res.receiptId}]: ${res.ingestedCount} frames ingested, ${res.deduplicatedCount} multi-mule witness records merged (${res.totalLedgerRecords} total verified in agency ledger).`
+        );
+      }
     } catch (err: any) {
       setErrorMessage(err?.message || 'Collector gateway sync failed.');
     } finally {
@@ -785,8 +855,8 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
   };
 
   const previewEncodedCustom = customMessage.trim() ? encodeAlertPacket(customMessage) : '';
-  const activeCharCount = previewEncodedCustom ? previewEncodedCustom.length : 0;
-  const isBudgetExceeded = customMessage.length > MAX_LORA_FRAME_BYTES;
+  const activeCharCount = previewEncodedCustom ? utf8ByteLength(previewEncodedCustom) : 0;
+  const isBudgetExceeded = utf8ByteLength(customMessage) > MAX_LORA_FRAME_BYTES;
   const peerNodesOnly = discoveredNodes.filter((n) => !n.isLocalNode);
 
   return (
@@ -818,7 +888,10 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
                 </span>
               </div>
               <p className="text-[11px] font-mono text-sky-200 truncate">
-                Waterway: <strong className="text-white">{effectiveWaterwayName}</strong> ({effectiveCoords.lat.toFixed(4)}°N, {Math.abs(effectiveCoords.lng).toFixed(4)}°W)
+                {hostMode === 'bitewindow' ? 'Waterway:' : 'Station / Basin:'}{' '}
+                <strong className="text-white">{effectiveWaterwayName}</strong> (
+                {effectiveCoords.lat.toFixed(4)}°{effectiveCoords.lat >= 0 ? 'N' : 'S'},{' '}
+                {Math.abs(effectiveCoords.lng).toFixed(4)}°{effectiveCoords.lng >= 0 ? 'E' : 'W'})
               </p>
             </div>
           </div>
@@ -930,7 +1003,7 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
             </button>
           </div>
 
-          <div className="hidden sm:flex items-center gap-1.5 text-[10px]">
+          <div className="flex items-center gap-1.5 text-[10px]">
             <span className="text-sky-200 font-bold">PROTOCOL:</span>
             <button
               type="button"
@@ -1188,6 +1261,15 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => setShowGatewayConfig((v) => !v)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#132a4a] hover:bg-[#1d3f6f] border border-sky-400/70 text-white font-black text-[11px] cursor-pointer flex items-center gap-1"
+                      title="Configure optional remote HTTPS Agency Collector Gateway URL"
+                    >
+                      <Sliders className="w-3 h-3" />
+                      <span>Endpoint</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleExportGeoJson}
                       className="px-3 py-1.5 rounded-lg bg-[#ffb800] hover:bg-amber-300 border-2 border-white text-slate-950 font-black text-[11px] cursor-pointer flex items-center gap-1 shadow-sm"
                       title="Export RFC 7946 GeoJSON for USGS / NPS / USFS GIS ingestion"
@@ -1207,6 +1289,31 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
                   </div>
                 </div>
 
+                {showGatewayConfig && (
+                  <div className="p-2.5 rounded-lg bg-[#081224] border border-sky-500/40 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <span className="text-[10px] text-sky-200 font-bold shrink-0">
+                      AGENCY GATEWAY URL:
+                    </span>
+                    <input
+                      type="url"
+                      value={gatewayUrlInput}
+                      onChange={(e) => setGatewayUrlInput(e.target.value)}
+                      placeholder="Leave blank for local offline ledger (or https://collector.example.org/ingest)"
+                      className="flex-1 bg-slate-950 border border-sky-500/60 rounded px-2.5 py-1 text-[11px] text-white outline-none focus:border-emerald-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        muleCollectorService.setGatewayEndpoint(gatewayUrlInput);
+                        setShowGatewayConfig(false);
+                      }}
+                      className="px-2.5 py-1 rounded bg-emerald-400 text-slate-950 font-black text-[10px] cursor-pointer shrink-0"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
+
                 {/* Live 32-Byte 0xA1 Backcountry Sensor Harvester & LoRa Relay */}
                 <div className="p-3 rounded-lg bg-[#0d1b36] border border-sky-400/50 space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1214,7 +1321,7 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
                       Outbound 0xA1 Backcountry Sensor Harvester (32-Byte Binary Frame)
                     </span>
                     <span className="text-[10px] text-sky-100">
-                      Packs 6x10-bit Callsign + 24-bit Lat/Lon + 3 Metrics + 5 Delta Steps + 4B SipHash MAC
+                      Packs 6-Byte ASCII Callsign + 24-bit Lat/Lon + 3 Metrics + 4 Delta Steps + 4B SipHash MAC
                     </span>
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2">
@@ -1628,25 +1735,47 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
                   1-Tap Tactical Mesh Broadcasts
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleSendBiteTelemetry}
-                    disabled={connectionStatus === 'disconnected' || isTransmitting}
-                    className="p-3.5 bg-[#0d1b36] hover:bg-[#162d57] disabled:opacity-50 border-2 border-emerald-400 rounded-xl text-left transition group cursor-pointer shadow-sm"
-                  >
-                    <div className="text-xs font-mono font-black text-white flex items-center justify-between">
-                      <span className="flex items-center gap-1.5">
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-400 text-slate-950 text-[10px] font-black">
-                          TX
+                  {hostMode === 'bitewindow' ? (
+                    <button
+                      type="button"
+                      onClick={handleSendBiteTelemetry}
+                      disabled={connectionStatus === 'disconnected' || isTransmitting}
+                      className="p-3.5 bg-[#0d1b36] hover:bg-[#162d57] disabled:opacity-50 border-2 border-emerald-400 rounded-xl text-left transition group cursor-pointer shadow-sm"
+                    >
+                      <div className="text-xs font-mono font-black text-white flex items-center justify-between">
+                        <span className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-400 text-slate-950 text-[10px] font-black">
+                            TX
+                          </span>
+                          <span>Broadcast Bite &amp; Solunar Report</span>
                         </span>
-                        <span>Broadcast Bite &amp; Solunar Report</span>
-                      </span>
-                      <Send className="w-3.5 h-3.5 text-emerald-400" />
-                    </div>
-                    <div className="text-[11px] text-sky-100 mt-1.5 font-mono truncate">
-                      TEMP:{Math.round(effectiveWaterTemp)}F| SOL:{effectiveSolunar}| BITE_INDEX:{effectiveBiteIndex.toFixed(1)}| FLOW:{effectiveFlowCfs}CFS
-                    </div>
-                  </button>
+                        <Send className="w-3.5 h-3.5 text-emerald-400" />
+                      </div>
+                      <div className="text-[11px] text-sky-100 mt-1.5 font-mono truncate">
+                        TEMP:{Math.round(effectiveWaterTemp)}F| SOL:{effectiveSolunar}| BITE_INDEX:{effectiveBiteIndex.toFixed(1)}| FLOW:{effectiveFlowCfs}CFS
+                      </div>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleHarvestAndRelaySensorFrame}
+                      disabled={isTransmitting}
+                      className="p-3.5 bg-[#0d1b36] hover:bg-[#162d57] disabled:opacity-50 border-2 border-emerald-400 rounded-xl text-left transition group cursor-pointer shadow-sm"
+                    >
+                      <div className="text-xs font-mono font-black text-white flex items-center justify-between">
+                        <span className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-400 text-slate-950 text-[10px] font-black">
+                            0xA1
+                          </span>
+                          <span>Harvest &amp; Relay 32B Sensor Frame</span>
+                        </span>
+                        <Database className="w-3.5 h-3.5 text-emerald-400" />
+                      </div>
+                      <div className="text-[11px] text-sky-100 mt-1.5 font-mono truncate">
+                        SipHash-2-4 Authenticated • IndexedDB Store-and-Forward + 915 MHz Relay
+                      </div>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1752,9 +1881,18 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-sky-500/40 flex items-center justify-between gap-2 text-[10px] font-mono">
                   <span className="text-sky-200 font-bold flex items-center gap-1 shrink-0">
                     <Cpu className="w-3 h-3 text-emerald-400" />
-                    <span>16B BINARY TELEMETRY FRAME:</span>
+                    <span>16B BINARY FRAME:</span>
                   </span>
-                  <span className="text-emerald-300 font-bold truncate">{compactBinaryHex}</span>
+                  <span className="text-emerald-300 font-bold truncate flex-1">{compactBinaryHex}</span>
+                  <button
+                    type="button"
+                    onClick={handleSendCompact16Binary}
+                    disabled={connectionStatus === 'disconnected' || isTransmitting}
+                    className="px-2 py-0.5 rounded bg-[#00d2ff] hover:bg-cyan-300 disabled:opacity-40 text-slate-950 font-black text-[10px] cursor-pointer shrink-0"
+                    title="Transmit 16-Byte CRC-8 Binary Payload on PORTNUM=256"
+                  >
+                    TX 16B
+                  </button>
                 </div>
               </div>
 
@@ -1765,7 +1903,10 @@ export const TacticalRadioModal: React.FC<TacticalRadioModalProps> = ({
                   {packetHistory.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => setPacketHistory([])}
+                      onClick={() => {
+                        meshtasticRadioService.clearPacketHistory();
+                        setPacketHistory([]);
+                      }}
                       className="px-2 py-0.5 rounded bg-slate-800 border border-slate-600 text-[10px] text-white hover:bg-slate-700 cursor-pointer"
                     >
                       Clear Log

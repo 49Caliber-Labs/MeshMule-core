@@ -6,3 +6,10 @@ dist-ssr
 .env.*
 !.env.example
 .DS_Store
+releases/
+*.jks
+*.keystore
+android/.gradle/
+android/app/build/
+android/build/
+android/capacitor-cordova-android-plugins/build/

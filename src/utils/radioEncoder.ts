@@ -47,13 +47,43 @@ export interface Compact16ByteParams {
   batteryPct: number;      // uint8 (0..100)
 }
 
+export interface DecodedCompact16BytePayload {
+  nodeId: number;
+  latitude: number;
+  longitude: number;
+  biteScorePct: number;
+  waterTempF: number;
+  baroDeltaHundredths: number;
+  flags: number;
+  sosActive: boolean;
+  majorSolunarActive: boolean;
+  liveUsgsActive: boolean;
+  fallingBaroActive: boolean;
+  batteryPct: number;
+  crcValid: boolean;
+}
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(str: string): number {
+  return utf8Encoder.encode(str).byteLength;
+}
+
 /**
- * Enforces the hard 160-character single-frame LoRa budget without breaking pipe boundaries when possible.
+ * Enforces the hard 160-byte single-frame LoRa UTF-8 air budget without splitting Unicode code points.
  */
 export function clampToLoRaBudget(frame: string, maxBytes: number = MAX_LORA_FRAME_BYTES): string {
   const clean = frame.replace(/[\r\n]+/g, ' ').trim();
-  if (clean.length <= maxBytes) return clean;
-  return clean.slice(0, maxBytes);
+  if (utf8ByteLength(clean) <= maxBytes) return clean;
+  let out = '';
+  let usedBytes = 0;
+  for (const ch of clean) {
+    const chBytes = utf8Encoder.encode(ch).byteLength;
+    if (usedBytes + chBytes > maxBytes) break;
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return out.trimEnd();
 }
 
 /**
@@ -215,12 +245,13 @@ export function decodeRadioPacket(payload: string): DecodedRadioFrame {
 
   if (raw.startsWith('ERR:')) {
     fields['ERR'] = raw.replace(/^ERR:\s*/i, '').trim();
+    const bLen = utf8ByteLength(raw);
     return {
       type: 'ERROR',
       fields,
       raw,
-      byteLength: raw.length,
-      isWithinBudget: raw.length <= MAX_LORA_FRAME_BYTES,
+      byteLength: bLen,
+      isWithinBudget: bLen <= MAX_LORA_FRAME_BYTES,
     };
   }
 
@@ -249,12 +280,13 @@ export function decodeRadioPacket(payload: string): DecodedRadioFrame {
     type = 'ALERT';
   }
 
+  const totalBytes = utf8ByteLength(raw);
   return {
     type,
     fields,
     raw,
-    byteLength: raw.length,
-    isWithinBudget: raw.length <= MAX_LORA_FRAME_BYTES,
+    byteLength: totalBytes,
+    isWithinBudget: totalBytes <= MAX_LORA_FRAME_BYTES,
   };
 }
 
@@ -304,6 +336,45 @@ export function encodeCompact16ByteBinary(params: Compact16ByteParams): Uint8Arr
   const bytes = new Uint8Array(buf);
   bytes[15] = crc8(bytes, 15);
   return bytes;
+}
+
+/**
+ * Decodes and verifies a 16-Byte Ultra-Compact Binary LoRa Payload (`PORTNUM=256`).
+ * Returns null if length !== 16 or CRC-8 checksum fails.
+ */
+export function decodeCompact16ByteBinary(bytes: Uint8Array): DecodedCompact16BytePayload | null {
+  if (!bytes || bytes.length !== 16) return null;
+  const expectedCrc = crc8(bytes, 15);
+  if (bytes[15] !== expectedCrc) return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const nodeId = view.getUint16(0, false);
+  const latitude = Number((view.getInt32(2, false) / 1e7).toFixed(6));
+  const longitude = Number((view.getInt32(6, false) / 1e7).toFixed(6));
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return null;
+
+  const biteScorePct = view.getUint8(10);
+  const waterTempF = view.getUint8(11);
+  const baroDeltaHundredths = view.getInt8(12);
+  const flags = view.getUint8(13);
+  const batteryPct = view.getUint8(14);
+  if (biteScorePct > 100 || batteryPct > 100) return null;
+
+  return {
+    nodeId,
+    latitude,
+    longitude,
+    biteScorePct,
+    waterTempF,
+    baroDeltaHundredths,
+    flags,
+    sosActive: (flags & 0x01) !== 0,
+    majorSolunarActive: (flags & 0x02) !== 0,
+    liveUsgsActive: (flags & 0x04) !== 0,
+    fallingBaroActive: (flags & 0x08) !== 0,
+    batteryPct,
+    crcValid: true,
+  };
 }
 
 /**

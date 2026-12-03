@@ -3,23 +3,22 @@
  *
  * Implements two bit-exact 32-byte (256-bit) LoRa frames (< 65ms airtime at SF7/250kHz):
  *
- * 1. Frame `0xA1` — Outbound Citizen-Science Backcountry Sensor Harvest Frame (32 Bytes):
+ * 1. Frame `0xA1` — Outbound Citizen-Science Backcountry Sensor Harvest Frame (32 Bytes, Little-Endian):
  *    - Byte 0:      Magic `0xA1`
- *    - Byte 1:      [7:4] Domain (1..5), [3:2] Step Interval (0=5m,1=15m,2=30m,3=60m),
+ *    - Byte 1:      [7:4] Domain (1..5), [3:2] Step Interval (0=5m, 1=15m, 2=30m, 3=60m),
  *                   [1] Solar Charging, [0] Threshold Exceeded
  *    - Byte 2:      [7] Tamper Alert, [6:0] Battery % (0..100)
- *    - Bytes 3..6:  Station Callsign (6 ASCII characters packed in 32-bit Base36 + 1-byte suffix)
- *    - Byte 7:      Callsign 6th char ASCII
- *    - Bytes 8..9:  Sequence Number (uint16 LE)
- *    - Bytes 10..11: Relative Sample Age in seconds / 4 (uint16 LE, up to 262,140s = 72.8h)
- *    - Bytes 12..14: Latitude (24-bit signed fixed-point, [-90, +90] -> ~1.1m precision)
- *    - Bytes 15..17: Longitude (24-bit signed fixed-point, [-180, +180] -> ~2.2m precision)
- *    - Bytes 18..19: Elevation ASL in meters (int16 LE)
- *    - Bytes 20..21: Primary Metric (int16 LE, scaled by domain)
- *    - Bytes 22..23: Secondary Metric (uint16 LE, scaled by domain)
- *    - Bytes 24..25: Tertiary Metric (uint16 LE, scaled by domain)
- *    - Bytes 26..27: 5 Historical Primary Delta Steps (packed 4-bit signed nibbles + 4-bit scale)
- *    - Bytes 28..31: 32-bit Keyed SipHash-2-4 Cryptographic MAC (uint32 LE)
+ *    - Bytes 3..8:  Station Callsign (6-byte uppercase ASCII `[A-Z0-9-]`, space-padded, e.g. `"YOS-G1"`)
+ *    - Bytes 9..10: Sequence Number (`uint16 LE`, 0..65,535)
+ *    - Byte 11:     Relative Sample Age in 15-second ticks (`uint8`, 0..255 -> 0..3,825s)
+ *    - Bytes 12..14: Latitude (`int24 LE` fixed-point, `round((lat / 90) * 8388607)`, ~1.1m precision)
+ *    - Bytes 15..17: Longitude (`int24 LE` fixed-point, `round((lon / 180) * 8388607)`, ~2.2m precision)
+ *    - Bytes 18..19: Elevation ASL in meters (`int16 LE`, -500m..+32,767m)
+ *    - Bytes 20..21: Primary Metric (`int16 LE`, scaled by domain `primaryScale`)
+ *    - Bytes 22..23: Secondary Metric (`uint16 LE`, scaled by domain `secondaryScale`)
+ *    - Bytes 24..25: Tertiary Metric (`uint16 LE`, scaled by domain `tertiaryScale`)
+ *    - Bytes 26..27: 4 Historical Primary Delta Nibbles (`t-4, t-3, t-2, t-1` signed 4-bit offsets in 0.1 primary units)
+ *    - Bytes 28..31: 32-bit Keyed SipHash-2-4 Cryptographic MAC (`uint32 LE` over Bytes 0..27)
  *
  * 2. Frame `0xB2` — Inbound "Ridge-Mule" 24-Hour USGS Hydrograph & Ephemeris Frame (32 Bytes):
  *    - Byte 0:      Magic `0xB2`
@@ -144,7 +143,7 @@ export interface SensorHarvestInput {
   secondaryValue: number;
   tertiaryValue: number;
   stepIntervalMinutes: 5 | 15 | 30 | 60;
-  historicalPrimarySeries: [number, number, number, number, number, number];
+  historicalPrimarySeries?: number[];
 }
 
 export interface DecodedSensorHarvestFrame {
@@ -305,22 +304,7 @@ function unpackSigned24(b0: number, b1: number, b2: number): number {
   return unsigned >= 0x800000 ? unsigned - 0x1000000 : unsigned;
 }
 
-function encodeCallsign5Bytes(callsign: string): [number, number, number, number, number] {
-  const clean = callsign
-    .toUpperCase()
-    .replace(/[^A-Z0-9-]/g, '')
-    .padEnd(5, ' ')
-    .slice(0, 5);
-  return [
-    clean.charCodeAt(0) & 0xff,
-    clean.charCodeAt(1) & 0xff,
-    clean.charCodeAt(2) & 0xff,
-    clean.charCodeAt(3) & 0xff,
-    clean.charCodeAt(4) & 0xff,
-  ];
-}
-
-function decodeCallsign5Bytes(bytes: Uint8Array, offset: number): string {
+function decodeCallsign6Bytes(bytes: Uint8Array, offset: number): string {
   let s = '';
   for (let i = 0; i < 6; i++) {
     const c = bytes[offset + i];
@@ -414,23 +398,25 @@ export function encodeSensorHarvestFrame(input: SensorHarvestInput): Uint8Array 
   );
   view.setUint16(24, tScaled, true);
 
-  // Bytes 26..27: 4 Historical Delta Nibbles (packed signed 4-bit offsets in tenths of primary unit)
-  const series = input.historicalPrimarySeries || [
-    input.primaryValue,
-    input.primaryValue,
-    input.primaryValue,
-    input.primaryValue,
-    input.primaryValue,
-    input.primaryValue,
-  ];
+  // Bytes 26..27: 4 Historical Delta Nibbles (packed signed 4-bit offsets in tenths of primary unit for t-4..t-1)
+  const rawSeries = input.historicalPrimarySeries || [];
+  const hist4 =
+    rawSeries.length >= 5
+      ? rawSeries.slice(rawSeries.length - 5, rawSeries.length - 1)
+      : [
+          rawSeries[0] ?? input.primaryValue,
+          rawSeries[1] ?? input.primaryValue,
+          rawSeries[2] ?? input.primaryValue,
+          rawSeries[3] ?? input.primaryValue,
+        ];
   const encodeSignedNibble = (deltaVal: number): number => {
     const q = Math.max(-8, Math.min(7, Math.round(deltaVal * 10)));
     return q < 0 ? q + 16 : q;
   };
-  const n0 = encodeSignedNibble(series[0] - input.primaryValue);
-  const n1 = encodeSignedNibble(series[1] - input.primaryValue);
-  const n2 = encodeSignedNibble(series[2] - input.primaryValue);
-  const n3 = encodeSignedNibble(series[3] - input.primaryValue);
+  const n0 = encodeSignedNibble(hist4[0] - input.primaryValue);
+  const n1 = encodeSignedNibble(hist4[1] - input.primaryValue);
+  const n2 = encodeSignedNibble(hist4[2] - input.primaryValue);
+  const n3 = encodeSignedNibble(hist4[3] - input.primaryValue);
   bytes[26] = ((n0 & 0x0f) << 4) | (n1 & 0x0f);
   bytes[27] = ((n2 & 0x0f) << 4) | (n3 & 0x0f);
 
@@ -469,7 +455,7 @@ export function decodeSensorHarvestFrame(
   const tamperAlert = (bytes[2] & 0x80) !== 0;
   const batteryPercent = bytes[2] & 0x7f;
 
-  const stationCallsign = decodeCallsign5Bytes(bytes, 3);
+  const stationCallsign = decodeCallsign6Bytes(bytes, 3);
   const sequenceNumber = view.getUint16(9, true);
   const relativeAgeSeconds = bytes[11] * 15;
 

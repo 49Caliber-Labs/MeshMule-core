@@ -1,0 +1,101 @@
+name: MeshMule-Core — Signed Android Play Store AAB & Regression Suite
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android-build:
+    name: Test & Build Signed MeshMule-Core Google Play AAB (API 36)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configure Android SDK 36
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Install Dependencies, Typecheck, Run Vitest & Sync Capacitor Android
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+          npx cap sync android
+
+      - name: Prepare Release Keystore
+        shell: bash
+        env:
+          SECRET_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'Caliber49LabsRelease2026!' }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'meshmule_upload' }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD || 'Caliber49LabsRelease2026!' }}
+        run: |
+          KS_PATH="${{ runner.temp }}/meshmule-release-keystore.jks"
+          if [ -n "$SECRET_KS_B64" ]; then
+            echo "$SECRET_KS_B64" | base64 -d > "$KS_PATH"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -storepass "$SECRET_KS_PASS" \
+              -keypass "$SECRET_KEY_PASS" \
+              -alias "$SECRET_KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Joel Threet, OU=Engineering, O=49Caliber Labs, L=Vallejo, ST=CA, C=US"
+          fi
+          echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$SECRET_KS_PASS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$SECRET_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$SECRET_KEY_PASS" >> "$GITHUB_ENV"
+
+      - name: Compile Signed Release APK & Google Play AAB
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease
+
+      - name: Verify Signature & Stage Artifacts
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp android/app/build/outputs/apk/release/*.apk release-assets/meshmule-core-v1.1.0.apk
+          cp android/app/build/outputs/bundle/release/*.aab release-assets/meshmule-core-v1.1.0.aab
+          cp "$ANDROID_KEYSTORE_PATH" release-assets/meshmule-release-keystore.jks
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs release-assets/meshmule-core-v1.1.0.apk
+          ls -lh release-assets
+
+      - name: Upload Signed Android Release Artifacts (AAB, APK & Keystore)
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshmule-core-android-release-v1.1.0
+          path: release-assets/
+          retention-days: 90

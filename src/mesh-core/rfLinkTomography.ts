@@ -156,15 +156,19 @@ export function analyzeBasinRfTomography(
   // Standard US 915 MHz Meshtastic system budget: +20 dBm TX + 2 dBi TX + 2 dBi RX - 2 dB feed = +22 dBm
   const systemLinkGainDbm = 22.0;
 
+  const safeOriginElev = Number.isFinite(originElevationMeters) ? originElevationMeters : 0;
+
   const chords: RfChordTomographyLink[] = validPeers.map((peer) => {
-    const { distanceKm, bearingDeg } = computeGreatCircleChord(
+    const { distanceKm: horizKm, bearingDeg } = computeGreatCircleChord(
       originLat,
       originLon,
       peer.lat,
       peer.lon
     );
-    const elevationDeltaMeters = Math.round(peer.elevationMetersAsl - originElevationMeters);
-    const slantRangeKm = Math.hypot(distanceKm, elevationDeltaMeters / 1000);
+    const peerElev = Number.isFinite(peer.elevationMetersAsl) ? peer.elevationMetersAsl : safeOriginElev;
+    const peerSnr = Number.isFinite(peer.snrDb) ? peer.snrDb : 0;
+    const elevationDeltaMeters = Math.round(peerElev - safeOriginElev);
+    const slantRangeKm = Number(Math.hypot(horizKm, elevationDeltaMeters / 1000).toFixed(3));
 
     // Theoretical Friis Free-Space Path Loss at 915 MHz:
     // FSPL(dB) = 20*log10(d_km) + 20*log10(915) + 32.44 = 20*log10(d_km) + 91.67
@@ -173,7 +177,7 @@ export function analyzeBasinRfTomography(
     );
 
     // Measured path loss accounting for LoRa processing gain below thermal floor
-    const snrAdjustment = peer.snrDb < 0 ? peer.snrDb * 0.35 : Math.min(3, peer.snrDb * 0.15);
+    const snrAdjustment = peerSnr < 0 ? peerSnr * 0.35 : Math.min(3, peerSnr * 0.15);
     const effectiveReceivedDbm = peer.rssiDbm + snrAdjustment;
     const measuredPathLossDb = Number((systemLinkGainDbm - effectiveReceivedDbm).toFixed(1));
     const excessLossDb = Number((measuredPathLossDb - theoreticalFsplDb).toFixed(1));
@@ -190,10 +194,13 @@ export function analyzeBasinRfTomography(
       peer.relativeHumidityPct ?? 60
     );
 
+    // Near-field / camp-proximity chords (< 150 m) cannot resolve boundary-layer ducting
+    const isFarFieldChord = slantRangeKm >= 0.15;
+
     // Lower excess loss over multi-km chords than expected indicates super-refractive surface ducting
     // (cold river/lake surface under warm air lid bending 915 MHz rays downward)
     const expectedTerrainExcessDb = 11.5 + Math.min(18, slantRangeKm * 1.4);
-    const propagationAnomalyDb = excessLossDb - expectedTerrainExcessDb;
+    const propagationAnomalyDb = isFarFieldChord ? excessLossDb - expectedTerrainExcessDb : 0;
 
     const estimatedKFactor = Number(
       Math.max(0.95, Math.min(2.35, 1.333 - propagationAnomalyDb * 0.028)).toFixed(2)
@@ -205,7 +212,10 @@ export function analyzeBasinRfTomography(
     let linkRegime: RfChordTomographyLink['linkRegime'] = 'NOMINAL_LINE_OF_SIGHT';
     let ecologicalImplication = '';
 
-    if (estimatedKFactor >= 1.52 || (slantRangeKm >= 1.2 && excessLossDb <= 8.5 && peer.snrDb >= 4)) {
+    if (
+      isFarFieldChord &&
+      (estimatedKFactor >= 1.52 || (slantRangeKm >= 1.2 && excessLossDb <= 8.5 && peerSnr >= 4))
+    ) {
       linkRegime = 'SURFACE_DUCTING_INVERSION';
       ecologicalImplication =
         'Super-refractive thermal inversion lid over water (K >= 1.52). Cold surface boundary layer traps midges/mayflies and concentrates twilight surface feeding.';
@@ -213,7 +223,7 @@ export function analyzeBasinRfTomography(
       linkRegime = 'CANYON_KNIFE_EDGE_DIFFRACTION';
       ecologicalImplication =
         'High-relief granite knife-edge diffraction (+26 dB excess loss). Deep gorge acoustic/wind shadow; calm eddy dry-fly pockets protected from ridge gusts.';
-    } else if (excessLossDb >= 21 || peer.snrDb <= -5.5) {
+    } else if (isFarFieldChord && (excessLossDb >= 21 || peerSnr <= -5.5)) {
       linkRegime = 'VAPOR_FOLIAR_ABSORPTION';
       ecologicalImplication =
         'Elevated 915 MHz dielectric absorption (wet canopy / boundary-layer humidity surge). Prime low-light streamer & terrestrials window.';
@@ -230,7 +240,7 @@ export function analyzeBasinRfTomography(
       bearingDeg,
       elevationDeltaMeters,
       rssiDbm: peer.rssiDbm,
-      snrDb: peer.snrDb,
+      snrDb: peerSnr,
       theoreticalFsplDb,
       measuredPathLossDb,
       excessLossDb,
