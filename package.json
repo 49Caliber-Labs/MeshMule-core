@@ -4,19 +4,35 @@
   "private": false,
   "description": "MeshMule-Core: Open-Source 915 MHz Off-Grid Citizen-Science Delay-Tolerant Networking (DTN), Distributed Barometric Phased-Array, Passive RF Atmospheric Tomography, & GPS-Denied Canyon SAR Engine.",
   "type": "module",
-  "main": "./src/lib.ts",
-  "types": "./src/lib.ts",
+  "main": "./dist-lib/lib.js",
+  "types": "./dist-lib/lib.d.ts",
   "files": [
+    "dist-lib",
     "src",
     "README.md",
     "LICENSE"
   ],
   "exports": {
-    ".": "./src/lib.ts",
-    "./mesh-core": "./src/mesh-core/index.ts",
-    "./radioEncoder": "./src/utils/radioEncoder.ts",
-    "./meshtasticRadioService": "./src/services/meshtasticRadioService.ts",
-    "./TacticalRadioModal": "./src/components/TacticalRadioModal.tsx"
+    ".": {
+      "types": "./dist-lib/lib.d.ts",
+      "default": "./dist-lib/lib.js"
+    },
+    "./mesh-core": {
+      "types": "./dist-lib/mesh-core/index.d.ts",
+      "default": "./dist-lib/mesh-core/index.js"
+    },
+    "./radioEncoder": {
+      "types": "./dist-lib/utils/radioEncoder.d.ts",
+      "default": "./dist-lib/utils/radioEncoder.js"
+    },
+    "./meshtasticRadioService": {
+      "types": "./dist-lib/services/meshtasticRadioService.d.ts",
+      "default": "./dist-lib/services/meshtasticRadioService.js"
+    },
+    "./TacticalRadioModal": {
+      "types": "./dist-lib/components/TacticalRadioModal.d.ts",
+      "default": "./dist-lib/components/TacticalRadioModal.js"
+    }
   },
   "license": "MIT",
   "repository": {
@@ -39,6 +55,8 @@
   "scripts": {
     "dev": "vite --port=3100 --host=0.0.0.0",
     "build": "vite build",
+    "build:lib": "node scripts/build-lib.mjs",
+    "prepack": "npm run build:lib",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
     "test": "vitest run",

@@ -89,11 +89,10 @@ jobs:
           mkdir -p release-assets
           cp android/app/build/outputs/apk/release/*.apk release-assets/meshmule-core-v1.1.0.apk
           cp android/app/build/outputs/bundle/release/*.aab release-assets/meshmule-core-v1.1.0.aab
-          cp "$ANDROID_KEYSTORE_PATH" release-assets/meshmule-release-keystore.jks
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs release-assets/meshmule-core-v1.1.0.apk
           ls -lh release-assets
 
-      - name: Upload Signed Android Release Artifacts (AAB, APK & Keystore)
+      - name: Upload Signed Android Release Artifacts (AAB & APK)
         uses: actions/upload-artifact@v4
         with:
           name: meshmule-core-android-release-v1.1.0

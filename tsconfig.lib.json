@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "declaration": true,
+    "declarationMap": false,
+    "sourceMap": false,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "types": ["vite/client"],
+    "rootDir": "./src",
+    "outDir": "./dist-lib"
+  },
+  "include": [
+    "src/lib.ts",
+    "src/types.ts",
+    "src/mesh-core/**/*.ts",
+    "src/utils/**/*.ts",
+    "src/services/**/*.ts",
+    "src/components/**/*.tsx"
+  ],
+  "exclude": ["src/__tests__/**", "node_modules", "dist", "dist-lib"]
+}
