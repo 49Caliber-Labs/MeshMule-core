@@ -170,7 +170,7 @@ Open `http://localhost:3100` to launch the **MeshMule-Core 915 MHz Transceiver &
 **MeshMule-Core** is maintained by **[49Caliber Labs](https://github.com/49Caliber-Labs)** as open-source public-interest infrastructure for off-grid environmental telemetry, conservation hydrology, and wilderness search-and-rescue.
 
 - **Sponsorship & Research Grant Tiers:** [github.com/J-O-E-L-T (Sponsorship & Grant Matrix)](https://github.com/J-O-E-L-T#-github-sponsors--research-grants-why-back-my-work)
-- **Commercial Companion Platform:** Integrated with **[BiteWindow Vector7](https://github.com/49Caliber-Labs/bitewindow-vector7)** (7-Vector Hydrologic, Solunar, & Microclimate Telemetry Engine indexing 34,651 nationwide USGS waterways).
+- **Commercial Companion Platform:** Integrated with **[BiteWindow Vector7](https://49caliber.com#releases)** (7-Vector Hydrologic, Solunar, & Microclimate Telemetry Engine indexing 34,651 nationwide USGS waterways).
 - **License:** MIT License — see [LICENSE](LICENSE).
 
 ---
