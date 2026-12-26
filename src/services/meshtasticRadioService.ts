@@ -697,7 +697,11 @@ export class MeshtasticRadioService {
   }
 
   public setWifiHost(host: string): void {
-    this.wifiHost = host.replace(/^https?:\/\//i, '').replace(/\/+$/, '').trim() || 'meshtastic.local';
+    let normalized = host.trim().replace(/^https?:\/\//i, '');
+    while (normalized.endsWith('/')) {
+      normalized = normalized.slice(0, -1);
+    }
+    this.wifiHost = normalized.trim() || 'meshtastic.local';
   }
 
   public getLastHardwareGpsFix(): HardwareGpsFix | null {
